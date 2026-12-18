@@ -165,7 +165,7 @@ def _extract_pdf_text(path: pathlib.Path) -> tuple[str, str]:
     if pdftotext:
         try:
             p = subprocess.run(
-                [pdftotext, "-layout", str(path), "-"], capture_output=True, text=True, timeout=30
+                [pdftotext, "-layout", str(path), "-"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30
             )
             if p.returncode == 0 and p.stdout.strip():
                 return "\n\n".join(
@@ -612,6 +612,7 @@ def _try_render_previews(
                     str(temp),
                     str(pptx_path.resolve()),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=80,
                 env=env,
@@ -647,6 +648,7 @@ def _try_render_previews(
                         str(pdf_path),
                         str(output_dir / prefix),
                     ],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=50,
                 )
@@ -1763,6 +1765,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "edge_band_probe": edge_probe,
             "edge_text_verification": edge_verification,
             "micro_refit": micro_refit_report,
+            "contrast_adaptations": [c for d in diffs for c in (d.get("contrast_adaptations") or [])],
             "pdf_geometry_summary": quality.get("pdf_geometry_summary", {"available": False, "pages_audited": 0}),
             "pages": [
                 dict(

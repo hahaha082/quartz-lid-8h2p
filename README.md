@@ -1,6 +1,6 @@
 # Academic Workflow Skills
 
-Public repository containing nine academic research workflow skills (v5.0.0):
+Public repository containing nine academic research workflow skills:
 
 - `skills/scientific-data-cleaner`
 - `skills/statistical-analysis-interpreter`

@@ -1,1 +1,1 @@
-https://github.com/hahaha082/academic-workflow-skills/tree/a48527bf1b27da34a58e277977bb932186fb521f/skills/research-data-visualizer
+https://github.com/hahaha082/academic-workflow-skills/tree/main/skills/research-data-visualizer

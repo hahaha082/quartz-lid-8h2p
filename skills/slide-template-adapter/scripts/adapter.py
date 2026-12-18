@@ -9,6 +9,230 @@ from evidence import source
 import native_deck as nd
 
 REL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_P_NS = "{http://schemas.openxmlformats.org/presentationml/2006/main}"
+
+
+def _theme_color_map(slide):
+    """Extract master theme <a:clrScheme> RGB map and <p:clrMap> aliases without external deps."""
+    colors = {
+        "dk1": (0, 0, 0),
+        "lt1": (255, 255, 255),
+        "dk2": (31, 73, 125),
+        "lt2": (238, 236, 225),
+    }
+    try:
+        master = slide.slide_layout.slide_master
+        for rel in master.part.rels.values():
+            if not rel.is_external and rel.reltype.endswith("/theme"):
+                from xml.etree import ElementTree as ET
+                theme_root = ET.fromstring(rel.target_part.blob)
+                scheme = theme_root.find(f".//{_A_NS}clrScheme")
+                if scheme is not None:
+                    for child in scheme:
+                        key = child.tag.split("}")[-1]
+                        srgb = child.find(f"{_A_NS}srgbClr")
+                        sys_c = child.find(f"{_A_NS}sysClr")
+                        hx = None
+                        if srgb is not None and srgb.get("val"):
+                            hx = srgb.get("val")
+                        elif sys_c is not None and sys_c.get("lastClr"):
+                            hx = sys_c.get("lastClr")
+                        if hx and len(hx) == 6:
+                            colors[key] = (int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16))
+                break
+        cmap = master._element.find(f"{_P_NS}clrMap")
+        if cmap is not None:
+            for alias, target in cmap.attrib.items():
+                if target in colors:
+                    colors[alias] = colors[target]
+        layout_ov = slide.slide_layout._element.find(f".//{_P_NS}clrMapOvr/{_A_NS}overrideClrMapping")
+        if layout_ov is not None:
+            for alias, target in layout_ov.attrib.items():
+                if target in colors:
+                    colors[alias] = colors[target]
+    except Exception:
+        pass
+    colors.setdefault("bg1", colors["lt1"])
+    colors.setdefault("tx1", colors["dk1"])
+    colors.setdefault("bg2", colors["lt2"])
+    colors.setdefault("tx2", colors["dk2"])
+    return colors
+
+
+def _apply_color_mods(rgb, el):
+    r, g, b = rgb
+    for child in el:
+        tag = child.tag.split("}")[-1]
+        val_s = child.get("val")
+        if not val_s:
+            continue
+        try:
+            f = int(val_s) / 100000.0
+        except ValueError:
+            continue
+        if tag == "lumMod":
+            r, g, b = r * f, g * f, b * f
+        elif tag == "lumOff":
+            r, g, b = r + 255.0 * f, g + 255.0 * f, b + 255.0 * f
+        elif tag == "tint":
+            r, g, b = r * f + 255.0 * (1.0 - f), g * f + 255.0 * (1.0 - f), b * f + 255.0 * (1.0 - f)
+        elif tag == "shade":
+            r, g, b = r * f, g * f, b * f
+    return (max(0, min(255, round(r))), max(0, min(255, round(g))), max(0, min(255, round(b))))
+
+
+def _extract_fill_rgb(container_el, theme_map):
+    if container_el is None:
+        return None
+    if container_el.find(f"{_A_NS}noFill") is not None:
+        return None
+    sf = container_el.find(f"{_A_NS}solidFill")
+    if sf is not None:
+        srgb = sf.find(f"{_A_NS}srgbClr")
+        if srgb is not None and srgb.get("val") and len(srgb.get("val")) == 6:
+            hx = srgb.get("val")
+            return _apply_color_mods((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)), srgb)
+        sc = sf.find(f"{_A_NS}schemeClr")
+        if sc is not None and sc.get("val") in theme_map:
+            return _apply_color_mods(theme_map[sc.get("val")], sc)
+    gf = container_el.find(f"{_A_NS}gradFill")
+    if gf is not None:
+        stops = []
+        for gs in gf.findall(f".//{_A_NS}gs"):
+            srgb = gs.find(f"{_A_NS}srgbClr")
+            sc = gs.find(f"{_A_NS}schemeClr")
+            if srgb is not None and srgb.get("val") and len(srgb.get("val")) == 6:
+                hx = srgb.get("val")
+                stops.append(_apply_color_mods((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)), srgb))
+            elif sc is not None and sc.get("val") in theme_map:
+                stops.append(_apply_color_mods(theme_map[sc.get("val")], sc))
+        if stops:
+            return tuple(round(sum(c[i] for c in stops) / len(stops)) for i in range(3))
+    return None
+
+
+def _resolve_slide_bg_rgb(slide, theme_map):
+    for layer in (slide, slide.slide_layout, slide.slide_layout.slide_master):
+        cSld = layer._element.find(f"{_P_NS}cSld")
+        if cSld is None:
+            continue
+        bg = cSld.find(f"{_P_NS}bg")
+        if bg is None:
+            continue
+        bgPr = bg.find(f"{_P_NS}bgPr")
+        rgb = _extract_fill_rgb(bgPr, theme_map)
+        if rgb is not None:
+            return rgb
+        bgRef = bg.find(f"{_P_NS}bgRef")
+        if bgRef is not None:
+            srgb = bgRef.find(f"{_A_NS}srgbClr")
+            if srgb is not None and srgb.get("val") and len(srgb.get("val")) == 6:
+                hx = srgb.get("val")
+                return _apply_color_mods((int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)), srgb)
+            sc = bgRef.find(f"{_A_NS}schemeClr")
+            if sc is not None and sc.get("val") in theme_map:
+                return _apply_color_mods(theme_map[sc.get("val")], sc)
+    return theme_map.get("bg1", (255, 255, 255))
+
+
+def _rel_luminance(rgb):
+    def _lin(c):
+        s = c / 255.0
+        return s / 12.92 if s <= 0.03928 else ((s + 0.055) / 1.055) ** 2.4
+    return 0.2126 * _lin(rgb[0]) + 0.7152 * _lin(rgb[1]) + 0.0722 * _lin(rgb[2])
+
+
+def _contrast_ratio(rgb1, rgb2):
+    l1, l2 = _rel_luminance(rgb1), _rel_luminance(rgb2)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _rgb_hex(rgb):
+    return f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
+
+
+def _layout_placeholder_has_explicit_fill(slide, shape):
+    if not getattr(shape, "is_placeholder", False):
+        return False
+    try:
+        pidx = shape.placeholder_format.idx
+        for ph in slide.slide_layout.placeholders:
+            if ph.placeholder_format.idx == pidx:
+                if ph._element.xpath(".//a:lstStyle//a:solidFill|.//a:defRPr/a:solidFill"):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def adapt_text_contrast(slide, shape, slide_bg_rgb, theme_map, slide_number=None, min_ratio=3.0):
+    """Ensure migrated text retains readable WCAG contrast (>=3.0) against its effective backdrop.
+
+    Respects each shape's own solid fill (e.g., light callout box on dark slide) before falling back
+    to the resolved target slide/layout/master background. Non-blocking; returns audit records.
+    """
+    try:
+        from pptx.dml.color import RGBColor
+    except ImportError:
+        return []
+    records = []
+    if getattr(shape, "shape_type", None) == 6:
+        for child in shape.shapes:
+            records.extend(adapt_text_contrast(slide, child, slide_bg_rgb, theme_map, slide_number, min_ratio))
+        return records
+    if not getattr(shape, "has_text_frame", False) or not shape.text.strip():
+        return records
+    spPr = shape._element.find(f"{_P_NS}spPr")
+    own_bg = _extract_fill_rgb(spPr, theme_map)
+    backdrop = own_bg if own_bg is not None else slide_bg_rgb
+    bg_lum = _rel_luminance(backdrop)
+    is_dark_bg = bg_lum < 0.25
+    target_rgb = (255, 255, 255) if is_dark_bg else (30, 41, 59)
+    if _contrast_ratio(target_rgb, backdrop) < min_ratio:
+        target_rgb = (255, 255, 255) if _contrast_ratio((255, 255, 255), backdrop) >= _contrast_ratio((0, 0, 0), backdrop) else (0, 0, 0)
+    default_tx = theme_map.get("tx1", (0, 0, 0))
+    inherits_styled_ph = _layout_placeholder_has_explicit_fill(slide, shape)
+    adapted_runs = 0
+    first_before = None
+    first_cr_before = None
+    for para in shape.text_frame.paragraphs:
+        pPr = para._p.find(f"{_A_NS}pPr")
+        para_rgb = _extract_fill_rgb(pPr.find(f"{_A_NS}defRPr") if pPr is not None else None, theme_map)
+        for run in para.runs:
+            if not (run.text or "").strip():
+                continue
+            rPr = run._r.find(f"{_A_NS}rPr")
+            run_rgb = _extract_fill_rgb(rPr, theme_map)
+            eff_rgb = run_rgb or para_rgb
+            if eff_rgb is None:
+                if inherits_styled_ph and own_bg is None:
+                    continue
+                eff_rgb = default_tx
+            cr = _contrast_ratio(eff_rgb, backdrop)
+            if cr < min_ratio:
+                run.font.color.rgb = RGBColor(*target_rgb)
+                if first_before is None:
+                    first_before = eff_rgb
+                    first_cr_before = cr
+                adapted_runs += 1
+    if adapted_runs:
+        records.append(
+            {
+                "slide": slide_number,
+                "shape_id": shape.shape_id,
+                "shape_name": shape.name,
+                "backdrop_source": "shape_fill" if own_bg is not None else "slide_background",
+                "backdrop_rgb": _rgb_hex(backdrop),
+                "before_rgb": _rgb_hex(first_before),
+                "after_rgb": _rgb_hex(target_rgb),
+                "contrast_before": round(first_cr_before, 2),
+                "contrast_after": round(_contrast_ratio(target_rgb, backdrop), 2),
+                "runs_adapted": adapted_runs,
+            }
+        )
+    return records
 
 
 def seed(spec, decks, order):
@@ -591,6 +815,9 @@ def build(prs, spec, root, add_page, edge_probe=None):
             if len(matched)==1:
                 item["layout_index"]=matched[0]
         sl = prs.slides.add_slide(select(prs, item, len(body)))
+        theme_map = _theme_color_map(sl)
+        slide_bg_rgb = _resolve_slide_bg_rgb(sl, theme_map)
+        contrast_edits = []
         if preserve:
             import geometry
             plan = geometry.positions(prs,orig,sl,content)
@@ -607,6 +834,9 @@ def build(prs, spec, root, add_page, edge_probe=None):
                     transfer_text(old, sl, obj, dest)
                 else:
                     dest = cloned_shape(old, sl, obj, area)
+                contrast_edits.extend(
+                    adapt_text_contrast(sl, dest, slide_bg_rgb, theme_map, slide_number=item["slide_number"])
+                )
                 if signature(obj) != signature(dest):
                     raise ValueError("content mismatch")
                 ledger.append(
@@ -648,6 +878,7 @@ def build(prs, spec, root, add_page, edge_probe=None):
                 mappings=ledger,
                 notes=item["speaker_notes"],
                 after_title=item["title"],
+                **({"contrast_adaptations": contrast_edits} if contrast_edits else {}),
             )
         )
     return records

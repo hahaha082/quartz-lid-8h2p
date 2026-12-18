@@ -3,7 +3,7 @@ name: slide-template-adapter
 description: Native academic PPTX template migration and template-based deck builder with real PDF whole-line header/footer band probing and verification, 4:3/16:9 and narrow-canvas slot pull-in, single-pass post-render safe text-bounds font micro-refit with automatic revert, native charts/workbooks, merged tables, cropped images, speaker notes, zero-config slides:[] auto-migration, fresh paper-to-template creation, and PyMuPDF PDF geometry audit.
 license: MIT
 metadata:
-  version: "5.0.0"
+  version: "5.1.0"
   compatibility: "Python 3.9+ with python-pptx, Pillow (optional PyMuPDF / LibreOffice)"
 ---
 
@@ -12,7 +12,7 @@ metadata:
 > 预算护栏：**64 请求 / 900 秒 / 16,384 tokens**。两命令闭环：**模板与原稿盘点 (`init`) → 选定模式编排 (`deck-spec.json`) → 原生构建、页眉实测、单次安全字号微调与 PDF 几何验收 (`build`)**；完整 JSON 样例见 [assets/deck-spec-template.json](./assets/deck-spec-template.json)，字段字典见 [references/domain-rules.md](./references/domain-rules.md)。
 
 ## 核心原则
-1. **严格继承目标母版与主题 XML**：基于目标 `template.pptx` 真实母版、色板与版式创建，绝不改写模板 XML（保存后校验 `template_xml_changed == []`）。
+1. **严格继承目标母版与主题 XML**：基于目标 `template.pptx` 真实母版、色板与版式创建，绝不改写模板 XML（保存后校验 `template_xml_changed == []`）；自动探测目标页深浅背景与形状自身底色，仅对低对比度（WCAG < 3.0）迁移文字自适应翻色并记入 `contrast_adaptations`。
 2. **真 PDF 整行页眉页脚实测 + 窄画布越界自动收进**：具备 LibreOffice 与 PyMuPDF 时按真实渲染词框探测母版/版式溢出页眉页脚并预留真实避让带，在成稿 PDF 逐页整行核验防子串误匹配；最小环境平滑回退 XML 几何测量，同时对 4:3 ↔ 16:9 / 窄画布越界占位框成组收进。
 3. **单次安全字号微调（不优即回退）**：初次导出后若实测标题/正文/表头字形越界且未在 `lock_size_ids` 锁定，最多执行 1 轮受限微调（保底字号：标题 `>= 16 pt`、正文 `>= 11 pt`、表头 `>= 9.5 pt`）；仅在溢出严格下降且无新碰撞时采纳，否则自动回退初稿并记入 `warnings[]`。
 4. **100% 原生保真 + 非阻断交付**：完整保留原生图表及内嵌 `.xlsx`、合并单元格表格、图片等比与裁剪参数、组合图形、超链接与全部讲稿；所有软审计仅记入 `warnings[]`，有效成稿 `result.json["status"]` 始终为 `"completed"`。
