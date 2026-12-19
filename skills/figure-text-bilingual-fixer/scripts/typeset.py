@@ -92,6 +92,7 @@ def discover_fonts(allowed_families: list[str] | None = None) -> dict[str, Any]:
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "/System/Library/Fonts/Helvetica.ttc",
         "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/segoeui.ttf",
         "C:/Windows/Fonts/calibri.ttf",
         "DejaVuSans.ttf",
         "arial.ttf",
@@ -174,17 +175,44 @@ def discover_fonts(allowed_families: list[str] | None = None) -> dict[str, Any]:
     }
 
 
-def _resolve_font_file(raw_font: str | None, text: str, rules: dict[str, Any] | None = None) -> tuple[str, int]:
-    if raw_font and raw_font not in ("AUTO", "AUTO_CJK", "AUTO_LATIN", "REPLACE_WITH_INSTALLED_FONT"):
-        return raw_font, 0
+def _font_cmap(font_path: str, font_index: int = 0, cache: dict[Any, Any] | None = None) -> set[int] | None:
+    key = (font_path, font_index)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            from fontTools.ttLib import TTFont
+        with TTFont(font_path, fontNumber=font_index, lazy=True) as tt:
+            cmap = set(tt.getBestCmap() or {})
+        if cache is not None:
+            cache[key] = cmap
+        return cmap
+    except Exception:
+        return None
+
+
+def _pick_covering_font(text: str, rules: dict[str, Any] | None = None, prefer_cjk: bool = False, fonts_cache: dict[Any, Any] | None = None) -> tuple[str, int] | None:
     allowed = (rules or {}).get("font_family") or (rules or {}).get("allowed_fonts")
     allowed_list = [allowed] if isinstance(allowed, str) else (list(allowed) if isinstance(allowed, list) else None)
     disc = discover_fonts(allowed_list)
-    needs_cjk = (raw_font == "AUTO_CJK") or any("\u3400" <= ch <= "\u9fff" for ch in text)
-    pick = disc.get("recommended_cjk") if needs_cjk else (disc.get("recommended_latin") or disc.get("recommended_cjk"))
-    if not pick:
+    needs_cjk = prefer_cjk or any("\u3400" <= ch <= "\u9fff" for ch in text)
+    ordered = (disc.get("cjk", []) + disc.get("latin", [])) if needs_cjk else (disc.get("latin", []) + disc.get("cjk", []))
+    needed = {ord(ch) for ch in text if not ch.isspace()}
+    for entry in ordered:
+        fp, fi = str(entry["path"]), int(entry.get("font_index", 0))
+        cmap = _font_cmap(fp, fi, fonts_cache)
+        if cmap is not None and needed.issubset(cmap):
+            return fp, fi
+    return (str(ordered[0]["path"]), int(ordered[0].get("font_index", 0))) if ordered else None
+
+
+def _resolve_font_file(raw_font: str | None, text: str, rules: dict[str, Any] | None = None, fonts_cache: dict[Any, Any] | None = None) -> tuple[str, int]:
+    if raw_font and raw_font not in ("AUTO", "AUTO_CJK", "AUTO_LATIN", "REPLACE_WITH_INSTALLED_FONT"):
+        return raw_font, 0
+    picked = _pick_covering_font(text, rules=rules, prefer_cjk=(raw_font == "AUTO_CJK"), fonts_cache=fonts_cache)
+    if not picked:
         raise ValueError("set font_file to an installed font path (auto-discovery found none)")
-    return str(pick["path"]), int(pick.get("font_index", 0))
+    return picked
 
 
 def _sample_border_hex(im) -> str:
@@ -202,6 +230,31 @@ def _sample_border_hex(im) -> str:
     g = sorted(p[1] for p in pts)[len(pts) // 2]
     b = sorted(p[2] for p in pts)[len(pts) // 2]
     return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _sample_box_perimeter_rgba(canvas, box: list[int]) -> tuple[int, int, int, int]:
+    """Sample a 2px inner perimeter around `box` and return median RGB for clean solid-bg fills."""
+    x, y, r, b = box
+    crop = canvas.crop((x, y, r, b)).convert("RGB")
+    bw, bh = crop.size
+    if bw <= 2 or bh <= 2:
+        p = crop.getpixel((0, 0))
+        return (int(p[0]), int(p[1]), int(p[2]), 255)
+    ring_px: list[tuple[int, int, int]] = []
+    step_x, step_y = max(1, bw // 48), max(1, bh // 48)
+    for dy in (0, 1, max(0, bh - 2), bh - 1):
+        for dx in range(0, bw, step_x):
+            ring_px.append(crop.getpixel((dx, dy)))
+    for dx in (0, 1, max(0, bw - 2), bw - 1):
+        for dy in range(0, bh, step_y):
+            ring_px.append(crop.getpixel((dx, dy)))
+    mid = len(ring_px) // 2
+    return (
+        int(sorted(p[0] for p in ring_px)[mid]),
+        int(sorted(p[1] for p in ring_px)[mid]),
+        int(sorted(p[2] for p in ring_px)[mid]),
+        255,
+    )
 
 
 def render_grid_overlay(source: Path, dest: Path, step: int = 0) -> dict[str, Any]:
@@ -340,12 +393,33 @@ def extract_ocr_candidates(source: Path, timeout: int = 25) -> dict[str, Any]:
 
 
 def layout(draw, font, text: str, width: float) -> str:
-    # Preserve numbers, units, Latin words and explicit newlines as atomic strings.
+    # Preserve numbers, units, exponents, p-values, CI tags, Latin words and explicit newlines as atomic strings.
     rows = []
     for para in text.split("\n"):
+        para = re.sub(r"(?<=\d) +(?:±|\+/-) +(?=[−+\-]?\d)", lambda m: m[0].replace(" ", "\u00a0"), para)
+        para = re.sub(
+            r"(?<=[A-Za-zµμΩ]) +(?=(?:cm|mm|m|s|mol|kg|L)(?:[⁻⁺][⁰¹²³⁴⁵⁶⁷⁸⁹]+|[−-]\d+)(?![a-zA-Z]))",
+            lambda m: m[0].replace(" ", "\u00a0"),
+            para,
+        )
+
+        def together(m):
+            return m[0].replace(" ", "\u00a0") if draw.textlength(m[0], font=font) <= width else m[0]
+
+        para = re.sub(
+            r"(?<![A-Za-z0-9_.])(?:"
+            r"[+\-−]?(?:\d+(?:\.\d+)?|\.\d+) *× *10(?:[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\^[+\-−]?\d+)"
+            r"(?: +[fpnuμµmkMG]?(?:W|V|A|Hz|Pa|J|Ω|mol|M|g|m|L|s)(?: +(?:L|s|m|cm|mol)[⁻⁺][⁰¹²³⁴⁵⁶⁷⁸⁹]+)?(?![A-Za-z]))?"
+            r"|[pP] *(?:[<>=≤≥]|<=|>=) *(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+\-−]?\d+)?"
+            r"|\d+(?:\.\d+)?% +CI"
+            r"|[nN] *= *\d+"
+            r")(?![A-Za-z0-9_]|\.\d)",
+            together,
+            para,
+        )
         # Use nonbreaking spaces during line fitting, restoring original spaces at output.
         para = re.sub(
-            r"(?<=\d) (?=(?:[fpnumkMμµ]?g|[fpnumkMμµ]?m|[mkμµ]?L|[pnuμµmkMG]?(?:W|V|A|Hz|Pa|J|Ω|mol|M)|°C|℃|%|s|min|h|ppm|ppb)(?:[/²³]|\b|$))",
+            r"(?<=\d) (?=(?:[fpnumkMμµ]?g|[fpnumkMμµ]?m|[mkμµ]?L|[pnuμµmkMG]?(?:W|V|A|Hz|Pa|J|Ω|mol|M)|°C|℃|%|s|min|h|ppm|ppb)(?:[/²³]|\b|(?=\s)|$))",
             "\u00a0",
             para,
         )
@@ -428,7 +502,7 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
     if not raw_file:
         raise ValueError("set font_file to an installed font path")
     if raw_file in ("AUTO", "AUTO_CJK", "AUTO_LATIN"):
-        file, auto_idx = _resolve_font_file(raw_file, text)
+        file, auto_idx = _resolve_font_file(raw_file, text, fonts_cache=fonts)
         index = int(job.get("font_index", spec.get("font_index", auto_idx)))
     else:
         file = raw_file
@@ -441,18 +515,19 @@ def draw_patch(patch, job: dict[str, Any], spec: dict[str, Any], fonts: dict[Any
         raise ValueError("invalid pixel size range")
     w, h = patch.width - 2 * pad, patch.height - 2 * pad
     glyphs = "not_checked"
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            from fontTools.ttLib import TTFont
-        if (file, index) not in fonts:
-            with TTFont(file, fontNumber=index, lazy=True) as f:
-                fonts[file, index] = set(f.getBestCmap() or {})
-        missing = sorted({ch for ch in text if not ch.isspace() and ord(ch) not in fonts[file, index]})
+    cmap = _font_cmap(file, index, fonts)
+    if cmap is not None:
+        missing = sorted({ch for ch in text if not ch.isspace() and ord(ch) not in cmap})
+        if missing:
+            alt = _pick_covering_font(text, fonts_cache=fonts)
+            if alt and (_font_cmap(alt[0], alt[1], fonts) or set()).issuperset({ord(ch) for ch in text if not ch.isspace()}):
+                file, index = alt
+                missing = []
+                glyphs = "cmap_fallback"
         if missing:
             raise ValueError("missing glyphs: " + "".join(missing))
-        glyphs = "cmap"
-    except ImportError:
-        pass
+        if glyphs == "not_checked":
+            glyphs = "cmap"
 
     for size in range(maximum, minimum - 1, -1):
         font = ImageFont.truetype(file, size, index=index)
@@ -576,10 +651,12 @@ def compose(src: Path, spec: dict[str, Any], dest: Path, clean: Path | None = No
         boxes.append(box)
         if layer:
             patch = layer.crop(box)
-        elif "background" in job:
+        elif "background" in job and str(job["background"]).strip().lower() != "auto":
             patch = Image.new("RGBA", (r - x, b - y), job["background"])
+        elif "background" in job and str(job["background"]).strip().lower() == "auto":
+            patch = Image.new("RGBA", (r - x, b - y), _sample_box_perimeter_rgba(canvas, box))
         else:
-            raise ValueError("provide --clean or explicit plain background")
+            raise ValueError("provide --clean or explicit plain background (or background='auto')")
         if clean and job.get("erase_box"):
             el, et, er, eb = job["erase_box"]
             if not x <= el < er <= r or not y <= et < eb <= b:
@@ -866,15 +943,12 @@ def feather_composite(
     for x, y, r, t in use_boxes:
         patch = ed.crop((x, y, r, t))
         if tone_match:
-            # Sample 2px border ring inside box from original vs edited for subtle exposure alignment
+            # Sample 2px inner ring median RGB (immune to stray stroke/text pixels) for exposure alignment
             bw, bh = r - x, t - y
             if bw >= 8 and bh >= 8:
-                ring = Image.new("L", (bw, bh), 255)
-                ImageDraw.Draw(ring).rectangle([2, 2, bw - 3, bh - 3], fill=0)
-                orig_patch = orig.crop((x, y, r, t))
-                m_orig = ImageStat.Stat(orig_patch.convert("RGB"), ring).mean
-                m_edit = ImageStat.Stat(patch.convert("RGB"), ring).mean
-                shifts = [max(-24, min(24, round(a - b))) for a, b in zip(m_orig, m_edit)] + [0]
+                orig_ring = _sample_box_perimeter_rgba(orig, [x, y, r, t])
+                edit_ring = _sample_box_perimeter_rgba(ed, [x, y, r, t])
+                shifts = [max(-24, min(24, orig_ring[c] - edit_ring[c])) for c in range(3)] + [0]
                 patch = patch.point([max(0, min(255, v + off)) for off in shifts for v in range(256)])
         fmask = _interior_feather_mask(r - x, t - y, feather_px)
         canvas.paste(patch, (x, y), fmask)

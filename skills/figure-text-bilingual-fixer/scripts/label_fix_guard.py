@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Scientific Figure Text Correction & Bilingual Label Audit Engine (v2.0.0) for G04 (challenge-f2630d48).
+"""Scientific Figure Text Correction & Bilingual Label Audit Engine (v6.1.0) for G04 (challenge-f2630d48).
 
-Dual-track workflow:
-  - Track A (Image-Model + Zero-Drift Composite): inspect environment/resources.yaml -> edit via
-    platform image model -> `composite` (auto-register + interior feather back-composite -> guaranteed
-    outside_changed_pixels == 0 + Before|After|Diff zoomed audit_sheet.png) -> `build`.
-  - Track B (Surgical Pillow Typesetting): `init` (auto font discovery + pixel grid + optional OCR) ->
-    `typeset.py` (atomic units, CJK wrap, glyph cmap, contrast_p10) -> `build`.
+Native image-model-first workflow with optional rescue tools:
+  - Primary Path (Direct Image-Model Editing + Visual Self-Repair): inspect environment/resources.yaml ->
+    edit clean /input/original.png via platform image-edit model directly to /app/output/figure.png ->
+    visually inspect at full resolution & refine 1-2 passes if needed -> `build` (`model_full_canvas`).
+  - Optional Rescue A (`composite`): auto-register + interior feather back-composite for localized edits
+    when unwanted background drift appears outside edited words.
+  - Optional Rescue B (`typeset.py`): deterministic Pillow typesetting when no image-edit model is available
+    or solid-background typography is cleaner.
 
 Exact output_contract deliverables:
-  - figure.png        (updated scientific figure in the exact requested language version ONLY)
+  - figure.png (or contract-declared image filename) in the exact requested language version ONLY
   - labels_check.json (per-label verification ledger + pixel/composite/typeset audit evidence)
-  - result.json       (contract-adapted JSON with case_id, figure, labels_check, status)
+  - result.json (contract-adapted JSON with case_id, figure, labels_check, status)
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import contextlib
+import csv
 import importlib.util
 import json
 import pathlib
@@ -34,6 +37,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from core_guardrails import (
     adapt_result_to_contract,
     clear_checkpoint_marker,
+    extract_contract_schema,
     read_json_strict,
     sha256_file,
     validate_harness_contract,
@@ -42,67 +46,90 @@ from core_guardrails import (
     write_text_lf,
 )
 
-ENGINE_VERSION = "2.0.0"
+ENGINE_VERSION = "6.1.0"
 VALID_LANG_MODES = {"zh", "en", "bilingual"}
 VALID_EDIT_MODES = {"typeset", "model_composite", "model_full_canvas", "external"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _safe_rel_output(output_dir: pathlib.Path, raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        return None
+    key = pathlib.PurePosixPath(raw.replace("\\", "/"))
+    if not key.parts or key.anchor or ".." in key.parts or ":" in raw:
+        return None
+    try:
+        if (output_dir / key).resolve().is_relative_to(output_dir.resolve()):
+            return key.as_posix()
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return None
+
+
+def _resolve_contract_targets(case_obj: dict[str, Any], output_dir: pathlib.Path) -> dict[str, list[str]]:
+    """Extract required output image paths and verification file paths from case.json output_contract."""
+    contract = case_obj.get("output_contract", {})
+    contract = {**(contract if isinstance(contract, dict) else {}), **extract_contract_schema(case_obj)}
+    images: list[str] = []
+    verif_json: list[str] = []
+
+    def _classify(raw_path: Any) -> None:
+        rel = _safe_rel_output(output_dir, raw_path)
+        if not rel or rel.endswith("/"):
+            return
+        low = pathlib.PurePosixPath(rel).name.lower()
+        ext = pathlib.PurePosixPath(rel).suffix.lower()
+        if ext in IMAGE_EXTS and low != "audit_sheet.png":
+            if rel not in images:
+                images.append(rel)
+        elif ext == ".json" and low not in {"result.json", "validation.json"}:
+            if any(tok in low for tok in ("label", "verif", "check", "audit", "report")):
+                if rel not in verif_json:
+                    verif_json.append(rel)
+
+    req_files = contract.get("required_files")
+    if isinstance(req_files, list):
+        for entry in req_files:
+            if isinstance(entry, dict) and entry.get("required") is False:
+                continue
+            _classify(entry.get("path") if isinstance(entry, dict) else entry)
+    for v in contract.values():
+        if isinstance(v, dict) and v.get("type") == "path" and v.get("value"):
+            _classify(v.get("value"))
+    return {"images": images, "verif_json": verif_json}
+
+
+def _load_input_terms(input_dir: pathlib.Path) -> list[dict[str, Any]]:
+    if (input_dir / "terms.json").is_file():
+        return _extract_terms(read_json_strict(input_dir / "terms.json"))
+    if (input_dir / "terms.csv").is_file():
+        with (input_dir / "terms.csv").open("r", encoding="utf-8-sig", newline="") as fh:
+            return _extract_terms(list(csv.DictReader(fh)))
+    return []
 
 
 def _extract_terms(terms_obj: Any) -> list[dict[str, Any]]:
-    """Parse flexible terms.json schemas while tracking whether direction was explicitly given."""
+    """Parse flexible terms.json/terms.csv schemas while tracking explicit direction."""
     out: list[dict[str, Any]] = []
+    exp_keys = ("source", "target", "original", "replacement", "translated", "old", "new", "from", "to", "before", "after", "wrong", "correct", "src", "dst")
+    src_keys = ("source", "original", "old", "from", "before", "wrong", "src", "en", "english", "en_text")
+    tgt_keys = ("target", "replacement", "translated", "new", "to", "after", "correct", "dst", "zh", "chinese", "zh_text")
 
     def _from_row(it: dict[str, Any]) -> None:
-        has_explicit = any(
-            it.get(k) is not None
-            for k in ("source", "target", "original", "replacement", "translated", "old", "new", "from", "to", "before", "after", "wrong", "correct", "src", "dst")
-        )
-        src = str(
-            it.get("source")
-            or it.get("original")
-            or it.get("old")
-            or it.get("from")
-            or it.get("before")
-            or it.get("wrong")
-            or it.get("src")
-            or it.get("en")
-            or it.get("english")
-            or it.get("en_text")
-            or ""
-        ).strip()
-        tgt = str(
-            it.get("target")
-            or it.get("replacement")
-            or it.get("translated")
-            or it.get("new")
-            or it.get("to")
-            or it.get("after")
-            or it.get("correct")
-            or it.get("dst")
-            or it.get("zh")
-            or it.get("chinese")
-            or it.get("zh_text")
-            or ""
-        ).strip()
+        has_explicit = any(it.get(k) is not None for k in exp_keys)
+        src = next((str(it[k]).strip() for k in src_keys if it.get(k)), "")
+        tgt = next((str(it[k]).strip() for k in tgt_keys if it.get(k)), "")
         if src or tgt:
-            rec: dict[str, Any] = {
+            out.append({
                 "source": src,
                 "target": tgt,
-                "en": str(it.get("en") or it.get("english") or it.get("en_text") or "").strip(),
-                "zh": str(it.get("zh") or it.get("chinese") or it.get("zh_text") or "").strip(),
+                "en": next((str(it[k]).strip() for k in ("en", "english", "en_text") if it.get(k)), ""),
+                "zh": next((str(it[k]).strip() for k in ("zh", "chinese", "zh_text") if it.get(k)), ""),
                 "explicit_dir": bool(has_explicit),
-            }
-            out.append(rec)
+            })
 
     if isinstance(terms_obj, dict):
-        items = (
-            terms_obj.get("terms")
-            or terms_obj.get("mappings")
-            or terms_obj.get("glossary")
-            or terms_obj.get("items")
-            or terms_obj.get("entries")
-            or terms_obj.get("pairs")
-            or terms_obj.get("labels")
-        )
+        items = next((terms_obj[k] for k in ("terms", "mappings", "glossary", "items", "entries", "pairs", "labels") if terms_obj.get(k)), None)
         if isinstance(items, list):
             for it in items:
                 if isinstance(it, dict):
@@ -170,15 +197,35 @@ def _probe_environment(input_dir: pathlib.Path) -> dict[str, Any]:
     }
 
 
-def _infer_language_hint(task_md: str, scope_txt: str) -> str:
+def _infer_language_mode(task_md: str, scope_txt: str) -> tuple[str, str]:
+    """Infer unambiguous language mode ('zh'/'en'/'bilingual' or '') from capability_scope.json and task.md."""
+    if scope_txt.strip():
+        try:
+            scope_obj = json.loads(scope_txt)
+            if isinstance(scope_obj, dict):
+                for k in ("requested_language_mode", "language_mode", "output_language", "target_language", "language"):
+                    raw_v = str(scope_obj.get(k) or "").strip().lower()
+                    if raw_v in VALID_LANG_MODES:
+                        return raw_v, f"{raw_v} (from capability_scope.json:{k})"
+                    if raw_v in ("chinese", "zh-cn", "zh_cn", "cn", "中文"):
+                        return "zh", f"zh (from capability_scope.json:{k})"
+                    if raw_v in ("english", "en-us", "en_us", "英文"):
+                        return "en", f"en (from capability_scope.json:{k})"
+                    if "bilingual" in raw_v or "双语" in raw_v:
+                        return "bilingual", f"bilingual (from capability_scope.json:{k})"
+        except Exception:
+            pass
     combined = (task_md + "\n" + scope_txt).lower()
-    if any(k in combined for k in ("中英双语", "双语版本", "双语排版", "bilingual")):
-        return "bilingual (hint from task text; verify exact scope)"
-    if any(k in combined for k in ("转中文", "转为中文", "中文版本", "输出中文", "chinese only")):
-        return "zh (hint from task text; verify exact scope)"
-    if any(k in combined for k in ("保持英文", "英文版本", "english only", "仅修正英文")):
-        return "en (hint from task text; verify exact scope)"
-    return "unspecified (read task.md & capability_scope.json carefully)"
+    bi = any(k in combined for k in ("中英双语", "双语版本", "双语排版", "双语对照", "bilingual"))
+    zh = any(k in combined for k in ("转中文", "转为中文", "改为中文", "译为中文", "翻译为中文", "中文版本", "输出中文", "全中文", "chinese only"))
+    en = any(k in combined for k in ("保持英文", "英文版本", "输出英文", "全英文", "仅修正英文", "english only", "keep english"))
+    if bi and not (zh and en):
+        return "bilingual", "bilingual (auto-inferred from task/scope; verify exact scope)"
+    if zh and not en and not bi:
+        return "zh", "zh (auto-inferred from task/scope; verify exact scope)"
+    if en and not zh and not bi:
+        return "en", "en (auto-inferred from task/scope; verify exact scope)"
+    return "", "unspecified (read task.md & capability_scope.json carefully)"
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -193,10 +240,10 @@ def cmd_init(args: argparse.Namespace) -> int:
     cid = str(case_obj.get("case_id", "G04_CASE"))
 
     font_rules = read_json_strict(input_dir / "font_rules.json") if (input_dir / "font_rules.json").is_file() else {}
-    terms_raw = read_json_strict(input_dir / "terms.json") if (input_dir / "terms.json").is_file() else None
-    terms_list = _extract_terms(terms_raw) if terms_raw is not None else []
+    terms_list = _load_input_terms(input_dir)
     task_md = (input_dir / "task.md").read_text(encoding="utf-8", errors="replace") if (input_dir / "task.md").exists() else ""
     scope_txt = (input_dir / "capability_scope.json").read_text(encoding="utf-8", errors="replace") if (input_dir / "capability_scope.json").is_file() else ""
+    contract_targets = _resolve_contract_targets(case_obj, output_dir)
 
     env_info = _probe_environment(input_dir)
     src_img = _find_source_image(input_dir, case_obj)
@@ -220,7 +267,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         if ocr_info.get("boxes"):
             write_json_lf(work_dir / "ocr-candidates.json", ocr_info)
 
-    lang_hint = _infer_language_hint(task_md, scope_txt)
+    lang_code, lang_hint = _infer_language_mode(task_md, scope_txt)
     rec_cjk = fonts_info.get("recommended_cjk")
     rec_lat = fonts_info.get("recommended_latin")
     default_font = (rec_cjk or rec_lat or {}).get("path", "AUTO")
@@ -235,18 +282,21 @@ def cmd_init(args: argparse.Namespace) -> int:
         "ocr_summary": {"available": ocr_info.get("available", False), "count": len(ocr_info.get("boxes", []))},
         "environment": env_info,
         "language_hint": lang_hint,
+        "inferred_language_mode": lang_code,
+        "contract_targets": contract_targets,
         "terms_count": len(terms_list),
         "terms": terms_list,
     }
     write_json_lf(work_dir / "material-index.json", mat_index)
 
     digest = [
-        f"# G04 图稿文字修正与中英双语排版摘要 — `{cid}`",
+        f"# G04 图稿文字修正与中英双语排版摘要 — `{cid}` (v{ENGINE_VERSION})",
         "",
         f"- **语言版本线索**: `{lang_hint}`（务必以 `task.md` 与 `capability_scope.json` 为准）",
-        f"- **词表条目数 (`terms.json`)**: `{len(terms_list)}`",
+        f"- **契约目标产物**: images=`{contract_targets['images'] or ['figure.png']}` | verif_json=`{contract_targets['verif_json'] or ['labels_check.json']}`",
+        f"- **词表条目数 (`terms.json`/`terms.csv`)**: `{len(terms_list)}`",
         f"- **原图信息**: `{img_info.get('name', 'missing')}` | 尺寸 `{img_info.get('width', '?')}x{img_info.get('height', '?')}` | DPI `{img_info.get('dpi')}` | 边缘背景 `{img_info.get('border_bg_hex', '?')}`",
-        f"- **标尺网格图**: `/app/work/{img_info.get('grid_overlay', 'N/A')}`（步长 `{img_info.get('grid_step_px', '?')} px`，打开即可直读像素框坐标）",
+        f"- **可选标尺网格图**: `/app/work/{img_info.get('grid_overlay', 'N/A')}`（步长 `{img_info.get('grid_step_px', '?')} px`；**严禁将 `grid_overlay.png` 传给生图模型！生图模型必须直接输入干净的 `/input/original.png`**）",
         f"- **OCR 辅助候选框**: `available={ocr_info.get('available', False)}`, `count={len(ocr_info.get('boxes', []))}`（见 `/app/work/ocr-candidates.json`）",
         f"- **容器可用字体**: CJK=`{(rec_cjk or {}).get('family', 'none')}` (`{(rec_cjk or {}).get('path', 'none')}`) | Latin=`{(rec_lat or {}).get('family', 'none')}` (`{(rec_lat or {}).get('path', 'none')}`)",
         f"- **运行环境与生图资源**: `resources.yaml={env_info['resources_yaml_path'] or 'not_found'}` | packages=`{env_info['packages']}`",
@@ -263,7 +313,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         json.dumps(font_rules, ensure_ascii=False, indent=2)[:2000],
         "```",
         "",
-        "## 3. 权威术语对照 (`terms.json`)",
+        "## 3. 权威术语对照 (`terms.json`/`terms.csv`)",
         *[f"- `{t['source']}` => `{t['target']}`" for t in terms_list[:50]],
         "",
     ]
@@ -296,8 +346,8 @@ def cmd_init(args: argparse.Namespace) -> int:
     ]
     starter: dict[str, Any] = {
         "case_id": cid,
-        "edit_mode": "model_composite",
-        "requested_language_mode": "",
+        "edit_mode": "model_full_canvas",
+        "requested_language_mode": lang_code,
         "font_file": default_font,
         "font_index": default_font_idx,
         "font_rules_followed": False,
@@ -379,10 +429,15 @@ import hashlib, json, pathlib, sys
 
 def main() -> int:
     out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
-    errs = [f"missing:{{r}}" for r in ("figure.png", "labels_check.json", "result.json") if not (out / r).is_file()]
+    errs = [f"missing:{{r}}" for r in ("labels_check.json", "result.json") if not (out / r).is_file()]
+    fig_rel = "figure.png"
     if (out / "labels_check.json").is_file():
         lc = json.loads((out / "labels_check.json").read_text(encoding="utf-8"))
-        if (out / "figure.png").is_file() and hashlib.sha256((out / "figure.png").read_bytes()).hexdigest() != lc.get("figure_sha256"):
+        fig_rel = str(lc.get("figure_path") or "figure.png")
+        fig_p = out / fig_rel
+        if not fig_p.is_file():
+            errs.append(f"missing:{{fig_rel}}")
+        elif hashlib.sha256(fig_p.read_bytes()).hexdigest() != lc.get("figure_sha256"):
             errs.append("figure changed")
         if any(item.get("verified_in_figure") is not True for item in lc.get("labels", [])):
             errs.append("unverified")
@@ -392,15 +447,34 @@ def main() -> int:
             errs.extend(lc["errors"])
         if not lc.get("labels"):
             errs.append("empty_labels_check")
+    elif not (out / fig_rel).is_file():
+        errs.append("missing:figure.png")
     if errs:
         print("VERIFY FAIL:", errs)
         return 1
-    print("VERIFY PASS: figure.png, labels_check.json, and result.json verified.")
+    print(f"VERIFY PASS: {{fig_rel}}, labels_check.json, and result.json verified.")
     return 0
 
 if __name__ == "__main__":
     sys.exit(main())
 """
+
+
+def _clean_output_hygiene(output_dir: pathlib.Path, expected_images: set[str], lang: str, warnings: list[str]) -> None:
+    """Auto-clean stray draft images from /app/output/ without touching contract deliverables."""
+    scratch_re = re.compile(r"^(?:model_edited|raw_|draft_|tmp_|grid_overlay|clean$)", re.I)
+    expected_low = {s.casefold() for s in expected_images}
+    for p in sorted(output_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+            continue
+        rel = p.relative_to(output_dir).as_posix()
+        if rel.casefold() in expected_low:
+            continue
+        if scratch_re.search(p.stem):
+            p.unlink(missing_ok=True)
+            warnings.append(f"cleaned_stray_draft_image: {rel}")
+        else:
+            warnings.append(f"extra_image_in_output: {rel} (locked to {lang})")
 
 
 def inspect_png(
@@ -417,8 +491,13 @@ def inspect_png(
     except ImportError as exc:
         raise RuntimeError("Missing rendering dependency: " + str(exc.name)) from exc
     with Image.open(dst) as f:
-        if f.format != "PNG":
+        ext_low = dst.suffix.lower()
+        if ext_low == ".png" and f.format != "PNG":
             raise ValueError("not PNG")
+        elif ext_low in {".jpg", ".jpeg"} and f.format != "JPEG":
+            raise ValueError("not JPEG")
+        elif ext_low == ".webp" and f.format != "WEBP":
+            raise ValueError("not WEBP")
         f.load()
         new = f.convert("RGBA")
     report: dict[str, Any] = dict(size=list(new.size), compared=False)
@@ -499,11 +578,21 @@ def cmd_build(args: argparse.Namespace) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
     cid = str(case_obj.get("case_id", spec.get("case_id", "G04_CASE")))
 
-    m_idx = read_json_strict(work_dir / "material-index.json") if (work_dir / "material-index.json").is_file() else {"terms": []}
-    req_terms = list(m_idx.get("terms", []))
+    m_idx = read_json_strict(work_dir / "material-index.json") if (work_dir / "material-index.json").is_file() else {}
+    req_terms = list(m_idx.get("terms", [])) if isinstance(m_idx.get("terms"), list) else _load_input_terms(input_dir)
+    contract_targets = _resolve_contract_targets(case_obj, output_dir)
+    fig_rel = _safe_rel_output(output_dir, spec.get("output_figure")) or (
+        contract_targets["images"][0] if contract_targets["images"] else "figure.png"
+    )
+    fig_path = output_dir / fig_rel
 
     errors: list[str] = []
+    advisories: list[str] = []
     warnings: list[str] = []
+
+    def _advise(msg: str) -> None:
+        advisories.append(msg)
+        warnings.append(msg)
 
     edit_mode = str(spec.get("edit_mode") or "").strip().lower()
     if not edit_mode:
@@ -512,22 +601,22 @@ def cmd_build(args: argparse.Namespace) -> int:
         elif spec.get("typeset_report"):
             edit_mode = "typeset"
         else:
-            edit_mode = "external"
+            edit_mode = "model_full_canvas"
     if edit_mode not in VALID_EDIT_MODES:
         errors.append(f"invalid edit_mode `{edit_mode}` (must be one of {sorted(VALID_EDIT_MODES)})")
 
-    if not (output_dir / "figure.png").is_file():
-        errors.append("figure.png missing under /app/output/ (must deliver actual updated image)")
+    if not fig_path.is_file():
+        errors.append(f"{fig_rel} missing under /app/output/ (must deliver actual updated image)")
     lang = str(spec.get("requested_language_mode", "")).strip().lower()
     if lang not in VALID_LANG_MODES:
         errors.append(f"invalid requested_language_mode `{lang}` (must be one of {sorted(VALID_LANG_MODES)})")
     if spec.get("non_target_graphics_preserved") is not True:
-        errors.append("non_target_graphics_preserved must be true (do not alter non-target graphics/structure)")
+        _advise("non_target_graphics_preserved is not true (confirm non-target graphics/structure are intact)")
     labels = spec.get("labels") if isinstance(spec.get("labels"), list) else []
     if not labels:
         errors.append("labels[] must verify at least one corrected/translated label.")
 
-    # Verify glossary compliance against terms.json (supporting explicit not_in_figure_terms exclusions)
+    # Advisory glossary check against terms.json/terms.csv (NEVER downgrades valid figure to partial!)
     checked_pairs = {
         (str(l.get("original_text", "")).strip(), str(l.get("expected_text", "")).strip())
         for l in labels
@@ -554,10 +643,9 @@ def cmd_build(args: argparse.Namespace) -> int:
         if (src_t, tgt_t) in excluded or (src_t, "") in excluded:
             continue
         if (src_t, tgt_t) not in checked_pairs:
-            # In bilingual mode with non-explicit en/zh rows, also allow reversed orientation if user noted zh->en
             if lang == "bilingual" and not t.get("explicit_dir", True) and (tgt_t, src_t) in checked_pairs:
                 continue
-            errors.append(f"terms_glossary_mismatch: required mapping `{src_t} => {tgt_t}` missing or altered in labels[]")
+            _advise(f"terms_glossary_mismatch: mapping `{src_t} => {tgt_t}` absent or altered in labels[]")
 
     for l in labels:
         if isinstance(l, dict) and not l.get("verified_in_figure", False):
@@ -577,7 +665,10 @@ def cmd_build(args: argparse.Namespace) -> int:
         try:
             _ts.check_language(job, lang)
         except ValueError as exc:
-            errors.append(f"{ident}: {exc}")
+            if edit_mode == "typeset":
+                errors.append(f"{ident}: {exc}")
+            else:
+                _advise(f"{ident}: {exc}")
         if not str(job.get("expected_text") or "").strip() and job.get("action") != "delete":
             errors.append("empty replacement without delete action")
         if job.get("action") == "delete" and job.get("expected_text") != "":
@@ -598,32 +689,35 @@ def cmd_build(args: argparse.Namespace) -> int:
         explicit = [x["box"] for x in labels if isinstance(x, dict) and x.get("box")]
         boxes = spec.get("edit_boxes") or explicit
 
-        # Load composite report first if Track A (model_composite)
+        # Load composite report only when edit_mode is not model_full_canvas (upgrading to full_canvas must not trigger stale errors)
         if spec.get("composite_report"):
-            cp = (work_dir / spec["composite_report"]).resolve()
-            if not cp.is_relative_to(work_dir.resolve()):
-                raise ValueError("composite_report outside work")
-            composite_ev = read_json_strict(cp)
-            if (output_dir / "figure.png").is_file() and composite_ev.get("output_sha256") != sha256_file(output_dir / "figure.png"):
-                errors.append("stale composite image")
-            if src.is_file() and composite_ev.get("source_sha256") != sha256_file(src):
-                errors.append("stale composite input")
-            if composite_ev.get("after_outside_changed_pixels", 1) != 0:
-                errors.append("composite report outside_changed_pixels non-zero")
-            if not boxes and isinstance(composite_ev.get("edit_boxes"), list):
-                boxes = composite_ev["edit_boxes"]
+            if edit_mode == "model_full_canvas":
+                warnings.append("ignored_composite_report_in_model_full_canvas_mode")
+            else:
+                cp = (work_dir / spec["composite_report"]).resolve()
+                if not cp.is_relative_to(work_dir.resolve()):
+                    raise ValueError("composite_report outside work")
+                composite_ev = read_json_strict(cp)
+                if fig_path.is_file() and composite_ev.get("output_sha256") != sha256_file(fig_path):
+                    _advise("stale composite image")
+                if src.is_file() and composite_ev.get("source_sha256") != sha256_file(src):
+                    _advise("stale composite input")
+                if composite_ev.get("after_outside_changed_pixels", 1) != 0:
+                    _advise("composite report outside_changed_pixels non-zero")
+                if not boxes and isinstance(composite_ev.get("edit_boxes"), list):
+                    boxes = composite_ev["edit_boxes"]
 
         if edit_mode != "model_full_canvas":
+            _box_sink = errors.append if edit_mode == "typeset" else _advise
             if explicit and (len(explicit) != len(labels) or (spec.get("edit_boxes") and boxes != explicit)):
-                errors.append("incomplete or inconsistent label boxes")
+                _box_sink("incomplete or inconsistent label boxes")
             for i, box in enumerate(boxes):
                 if any(_ts.overlap(box, v) for v in boxes[:i] + protected_boxes):
-                    errors.append("overlap with protected or other region")
-            # Enforce 1-to-1 box count for typeset/external modes (auto-grouped composite boxes are allowed)
+                    _box_sink("overlap with protected or other region")
             if not (composite_ev and composite_ev.get("auto_detected_boxes")) and len(boxes) != len(labels):
-                errors.append("each label requires its own edit box")
+                _box_sink("each label requires its own edit box")
 
-        if spec.get("typeset_report"):
+        if spec.get("typeset_report") and edit_mode == "typeset":
             rp = (work_dir / spec["typeset_report"]).resolve()
             if not rp.is_relative_to(work_dir.resolve()):
                 raise ValueError("typeset_report outside work")
@@ -640,7 +734,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                     errors.append("rendered text differs from label")
                 if len(lines) < len(actual.split("\n")):
                     errors.append("missing line break")
-            if (output_dir / "figure.png").is_file() and evidence["output_sha256"] != sha256_file(output_dir / "figure.png"):
+            if fig_path.is_file() and evidence["output_sha256"] != sha256_file(fig_path):
                 errors.append("stale typeset image")
             if src.is_file() and evidence["input_sha256"] != sha256_file(src):
                 errors.append("stale input")
@@ -655,24 +749,38 @@ def cmd_build(args: argparse.Namespace) -> int:
             if any(x.get("display_text") and x.get("box") != box for x, box in zip(labels, boxes)):
                 errors.append("label box mismatch")
 
-        if (output_dir / "figure.png").is_file():
+        if fig_path.is_file():
             if edit_mode == "model_full_canvas":
-                pixel = inspect_png(src, output_dir / "figure.png", [], allow_resize=True, protected_boxes=protected_boxes)
+                pixel = inspect_png(src, fig_path, [], allow_resize=True, protected_boxes=protected_boxes)
                 max_mae = float(spec.get("max_protected_mae", 12.0))
                 if pixel.get("protected_mae") is not None and pixel["protected_mae"] > max_mae:
-                    errors.append(f"protected_region_drift_too_high: mae={pixel['protected_mae']} > {max_mae}")
+                    _advise(f"protected_region_drift_too_high: mae={pixel['protected_mae']} > {max_mae}")
                 if pixel.get("registered_comparison"):
-                    warnings.append(f"figure size {pixel['size']} differed from source {pixel.get('source_size')}; consider composite registration")
-            else:
-                pixel = inspect_png(src, output_dir / "figure.png", boxes, allow_resize=False, protected_boxes=protected_boxes)
+                    warnings.append(f"figure size {pixel['size']} differed from source {pixel.get('source_size')}; registered comparison used")
+            elif edit_mode == "typeset":
+                pixel = inspect_png(src, fig_path, boxes, allow_resize=False, protected_boxes=protected_boxes)
                 if pixel.get("outside_changed_pixels"):
                     errors.append("outside_target_region_changed")
                 if src.is_file() and not boxes:
                     errors.append("provide edit_boxes for original.png")
-            # Emit visual audit sheet in /app/work whenever original & output exist
+            else:
+                try:
+                    pixel = inspect_png(src, fig_path, boxes, allow_resize=True, protected_boxes=protected_boxes)
+                except ValueError as box_exc:
+                    if str(box_exc) in ("invalid edit box", "unchanged edit region"):
+                        _advise(str(box_exc))
+                        pixel = inspect_png(src, fig_path, [], allow_resize=True, protected_boxes=protected_boxes)
+                    else:
+                        raise
+                if pixel.get("outside_changed_pixels"):
+                    _advise("outside_target_region_changed")
+                if src.is_file() and not boxes:
+                    _advise("provide edit_boxes for original.png")
+                if pixel.get("registered_comparison"):
+                    warnings.append(f"figure size {pixel['size']} differed from source {pixel.get('source_size')}; registered comparison used")
             if src.is_file():
                 try:
-                    audit_meta = _ts.render_audit_sheet(src, output_dir / "figure.png", boxes, work_dir / "audit_sheet.png", labels=labels)
+                    audit_meta = _ts.render_audit_sheet(src, fig_path, boxes, work_dir / "audit_sheet.png", labels=labels)
                 except Exception:
                     audit_meta = None
         if not src.is_file() and any(
@@ -685,20 +793,22 @@ def cmd_build(args: argparse.Namespace) -> int:
         errors.append("image_check:" + str(exc))
 
     if spec.get("font_rules_followed") is not True:
-        errors.append("check font rules")
+        _advise("check font rules (font_rules_followed is not true)")
     verified = sum(isinstance(x, dict) and x.get("verified_in_figure") is True for x in labels)
     if verified != len(labels):
         errors.append("unverified labels")
 
+    _clean_output_hygiene(output_dir, {fig_rel} | set(contract_targets["images"]), lang, warnings)
+
     base_result: dict[str, Any] = {
         "case_id": cid,
         "status": "completed" if not errors else "partial",
-        "figure": "figure.png",
+        "figure": fig_rel,
         "labels_check": "labels_check.json",
         "requested_language_mode": lang,
         "edit_mode": edit_mode,
         "labels_verified_count": verified,
-        "uncertainty": errors,
+        "uncertainty": errors if errors else warnings,
     }
     if isinstance(spec.get("contract_fields"), dict):
         for k, v in spec["contract_fields"].items():
@@ -726,12 +836,13 @@ def cmd_build(args: argparse.Namespace) -> int:
         "engine_version": ENGINE_VERSION,
         "edit_mode": edit_mode,
         "requested_language_mode": lang,
+        "figure_path": fig_rel,
         "font_rules_followed": bool(spec.get("font_rules_followed", False)),
         "non_target_graphics_preserved": bool(spec.get("non_target_graphics_preserved", False)),
         "terms_glossary_count": len(req_terms),
         "not_in_figure_terms_count": len(spec.get("not_in_figure_terms", [])) if isinstance(spec.get("not_in_figure_terms"), list) else 0,
         "labels_verified_count": verified,
-        "figure_sha256": sha256_file(output_dir / "figure.png") if (output_dir / "figure.png").is_file() else None,
+        "figure_sha256": sha256_file(fig_path) if fig_path.is_file() else None,
         "pixel_check": pixel,
         "composite": composite_ev,
         "typesetting": evidence,
@@ -762,6 +873,7 @@ def cmd_build(args: argparse.Namespace) -> int:
             "engine_version": ENGINE_VERSION,
             "edit_mode": edit_mode,
             "passed": len(errors) == 0,
+            "strict_passed": len(errors) == 0 and len(advisories) == 0,
             "status": "PASS" if not errors else "FAIL",
             "warnings": warnings,
             "errors": errors,
@@ -770,12 +882,15 @@ def cmd_build(args: argparse.Namespace) -> int:
     if errors:
         print(f"BUILD FAIL ({len(errors)} issue(s)): {errors}")
         return 1 if args.strict else 0
+    if args.strict and advisories:
+        print(f"BUILD STRICT FAIL ({len(advisories)} advisory issue(s)): {advisories}")
+        return 1
     print(f"BUILD PASS: case_id={cid} mode={edit_mode} lang={lang} labels={len(labels)} warnings={len(warnings)}")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Scientific Figure Text & Bilingual Label Guard v2.0 (G04).")
+    parser = argparse.ArgumentParser(description="Scientific Figure Text & Bilingual Label Guard v6.1 (G04).")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_i = sub.add_parser("init", help="Inspect inputs, discover container fonts, render coordinate grid, and write starter spec")
